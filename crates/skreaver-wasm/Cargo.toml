@@ -1,0 +1,27 @@
+[package]
+name = "skreaver-wasm"
+version = "0.6.0"
+edition = "2021"
+authors = ["Oleksandr Husiev <ohusiev@icloud.com>"]
+license = "MIT"
+description = "WASM-compatible MCP and A2A protocol types for Skreaver"
+repository = "https://github.com/shurankain/skreaver"
+keywords = ["wasm", "mcp", "a2a", "protocol", "agent"]
+categories = ["wasm"]
+
+# Standalone deps — no workspace references to avoid pulling tokio/dashmap/sysinfo
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+wasm-bindgen = { version = "0.2", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[features]
+default = []
+js = ["wasm-bindgen"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]

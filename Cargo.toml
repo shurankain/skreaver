@@ -185,6 +185,7 @@ members = [
   "crates/skreaver-agent",
   "crates/skreaver-gateway",
   "crates/skreaver-guardrails",
+  "crates/skreaver-wasm",
 ]
 resolver = "2"
 
