@@ -6,6 +6,7 @@ pub mod a2a;
 pub mod agents;
 pub mod auth;
 pub mod health;
+pub mod mcp;
 pub mod metrics;
 pub mod oauth;
 pub mod observations;

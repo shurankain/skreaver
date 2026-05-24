@@ -56,6 +56,7 @@ pub mod adapter;
 pub mod elicitation;
 pub mod error;
 pub mod server;
+pub mod server_card;
 pub mod tasks;
 
 // Bridge module requires client feature
@@ -66,6 +67,7 @@ pub mod bridge;
 pub use adapter::{McpToolAnnotations, McpToolDefinition, ToolAdapter};
 pub use error::{McpError, McpResult};
 pub use server::McpServer;
+pub use server_card::{AuthInfo, McpServerCard, ServerCapabilities, ServerMeta};
 
 // Tasks re-exports (2025-11-25 spec)
 pub use tasks::{McpTask, McpTaskManager, McpTaskStatus};
