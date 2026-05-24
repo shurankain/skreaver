@@ -513,6 +513,62 @@ pub trait SnapshotableMemory: Send + Sync {
     fn restore(&mut self, snapshot: &str) -> Result<(), crate::error::MemoryError>;
 }
 
+// --- Async Memory Traits ---
+//
+// These complement the sync traits above. Async backends (Redis, Postgres)
+// implement both sync and async traits. Sync backends (File, SQLite, InMemory)
+// only implement the sync traits. Callers choose which to use based on context.
+
+/// Async read operations for memory backends with I/O.
+#[async_trait::async_trait]
+pub trait AsyncMemoryReader: Send + Sync {
+    /// Load a value by key (async).
+    async fn load(&self, key: &MemoryKey) -> Result<Option<String>, crate::error::MemoryError>;
+
+    /// Load multiple values by keys (async, default: sequential).
+    async fn load_many(
+        &self,
+        keys: &[MemoryKey],
+    ) -> Result<Vec<Option<String>>, crate::error::MemoryError> {
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            results.push(self.load(key).await?);
+        }
+        Ok(results)
+    }
+}
+
+/// Async write operations for memory backends with I/O.
+///
+/// Uses `&self` (not `&mut self`) because async backends use interior
+/// mutability via connection pools.
+#[async_trait::async_trait]
+pub trait AsyncMemoryWriter: Send + Sync {
+    /// Store a key-value pair (async).
+    async fn store(&self, update: MemoryUpdate) -> Result<(), crate::error::MemoryError>;
+
+    /// Store multiple key-value pairs (async, default: sequential).
+    async fn store_many(
+        &self,
+        updates: Vec<MemoryUpdate>,
+    ) -> Result<(), crate::error::MemoryError> {
+        for update in updates {
+            self.store(update).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Async snapshot/restore operations.
+#[async_trait::async_trait]
+pub trait AsyncSnapshotableMemory: Send + Sync {
+    /// Create a snapshot of the current state (async).
+    async fn snapshot(&self) -> Option<String>;
+
+    /// Restore from a snapshot (async).
+    async fn restore(&self, snapshot: &str) -> Result<(), crate::error::MemoryError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

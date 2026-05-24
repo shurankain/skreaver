@@ -376,6 +376,59 @@ impl TransactionalMemory for PostgresMemory {
     }
 }
 
+#[async_trait::async_trait]
+impl skreaver_core::memory::AsyncMemoryReader for PostgresMemory {
+    async fn load(
+        &self,
+        key: &skreaver_core::memory::MemoryKey,
+    ) -> Result<Option<String>, MemoryError> {
+        self.load_async(key).await
+    }
+}
+
+#[async_trait::async_trait]
+impl skreaver_core::memory::AsyncMemoryWriter for PostgresMemory {
+    async fn store(&self, update: skreaver_core::memory::MemoryUpdate) -> Result<(), MemoryError> {
+        self.store_async(update).await
+    }
+}
+
+#[async_trait::async_trait]
+impl skreaver_core::memory::AsyncSnapshotableMemory for PostgresMemory {
+    async fn snapshot(&self) -> Option<String> {
+        let rt = match tokio::runtime::Handle::try_current() {
+            Ok(rt) => rt,
+            Err(_) => return None,
+        };
+        let data = match self.get_all_data().await {
+            Ok(d) => d,
+            Err(_) => return None,
+        };
+        serde_json::to_string(&data).ok()
+    }
+
+    async fn restore(&self, snapshot: &str) -> Result<(), MemoryError> {
+        let data: std::collections::HashMap<String, String> = serde_json::from_str(snapshot)
+            .map_err(|e| MemoryError::RestoreFailed {
+                backend: skreaver_core::error::MemoryBackend::Postgres,
+                kind: skreaver_core::error::MemoryErrorKind::DeserializationError {
+                    details: e.to_string(),
+                },
+            })?;
+        self.clear_all_data().await?;
+        for (key, value) in data {
+            if let Ok(memory_key) = skreaver_core::memory::MemoryKey::new(&key) {
+                let update = skreaver_core::memory::MemoryUpdate {
+                    key: memory_key,
+                    value,
+                };
+                self.store_async(update).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 // MemoryAdmin implementation for PostgresMemory
 impl MemoryAdmin for PostgresMemory {
     fn backup(&self) -> Result<BackupHandle, MemoryError> {

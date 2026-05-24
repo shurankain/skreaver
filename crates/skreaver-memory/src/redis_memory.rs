@@ -468,6 +468,42 @@ impl SnapshotableMemory for RedisMemory {
 }
 
 #[cfg(feature = "redis")]
+#[async_trait::async_trait]
+impl skreaver_core::memory::AsyncMemoryReader for RedisMemory {
+    async fn load(&self, key: &MemoryKey) -> Result<Option<String>, MemoryError> {
+        self.load_async(key).await
+    }
+
+    async fn load_many(&self, keys: &[MemoryKey]) -> Result<Vec<Option<String>>, MemoryError> {
+        self.load_many_async(keys).await
+    }
+}
+
+#[cfg(feature = "redis")]
+#[async_trait::async_trait]
+impl skreaver_core::memory::AsyncMemoryWriter for RedisMemory {
+    async fn store(&self, update: MemoryUpdate) -> Result<(), MemoryError> {
+        self.store_async(update).await
+    }
+
+    async fn store_many(&self, updates: Vec<MemoryUpdate>) -> Result<(), MemoryError> {
+        self.store_many_async(updates).await
+    }
+}
+
+#[cfg(feature = "redis")]
+#[async_trait::async_trait]
+impl skreaver_core::memory::AsyncSnapshotableMemory for RedisMemory {
+    async fn snapshot(&self) -> Option<String> {
+        self.snapshot_async().await.unwrap_or(None)
+    }
+
+    async fn restore(&self, snapshot: &str) -> Result<(), MemoryError> {
+        self.restore_async(snapshot).await
+    }
+}
+
+#[cfg(feature = "redis")]
 impl RedisConnectionProvider for RedisMemory {
     async fn get_connection(&self) -> Result<PooledConnection, MemoryError> {
         RedisPoolUtils::get_connection(&self.pool, &self.metrics).await

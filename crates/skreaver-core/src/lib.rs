@@ -26,7 +26,8 @@ pub use database::{
 pub use error::{SkreverError, SkreverResult};
 pub use in_memory::InMemoryMemory;
 pub use memory::{
-    MemoryKey, MemoryReader, MemoryUpdate, MemoryWriter, SnapshotableMemory, TransactionalMemory,
+    AsyncMemoryReader, AsyncMemoryWriter, AsyncSnapshotableMemory, MemoryKey, MemoryReader,
+    MemoryUpdate, MemoryWriter, SnapshotableMemory, TransactionalMemory,
 };
 pub use metadata::{Metadata, MetadataBuilder, MetadataError, MetadataKey, MetadataValue};
 pub use sanitization::{
