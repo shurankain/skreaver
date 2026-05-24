@@ -49,6 +49,8 @@ pub struct HttpAgentRuntime<T: ToolRegistry> {
     pub connection_tracker: Arc<crate::runtime::connection_limits::ConnectionTracker>,
     /// API key manager for secure key storage, rotation, and revocation
     pub api_key_manager: Arc<skreaver_core::ApiKeyManager>,
+    /// OAuth 2.1 manager (None if OAuth is not configured)
+    pub oauth_manager: Option<Arc<skreaver_core::auth::oauth::OAuthManager>>,
 }
 
 // AgentInstance and CoordinatorTrait are now imported from agent_instance module
@@ -208,6 +210,7 @@ impl<T: ToolRegistry + Clone + Send + Sync + 'static> HttpAgentRuntime<T> {
             security_config: security_config_arc,
             connection_tracker,
             api_key_manager,
+            oauth_manager: None,
         }
     }
 

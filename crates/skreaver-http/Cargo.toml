@@ -52,6 +52,9 @@ governor = { workspace = true }
 futures = { workspace = true }
 tokio-stream = { workspace = true }
 
+# OAuth token exchange
+reqwest = { workspace = true, features = ["json"] }
+
 # Time formatting
 humantime = { workspace = true }
 

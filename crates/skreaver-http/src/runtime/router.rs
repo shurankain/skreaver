@@ -31,6 +31,8 @@ use crate::runtime::{
         // Agents
         list_agents,
         metrics_endpoint,
+        // OAuth 2.1
+        oauth::{oauth_authorize, oauth_callback, oauth_refresh},
         // Observations
         observe_agent,
         observe_agent_stream,
@@ -76,7 +78,10 @@ impl<T: ToolRegistry + Clone + Send + Sync + 'static> HttpAgentRuntime<T> {
             .route("/health", get(health_check))
             .route("/ready", get(readiness_check))
             .route("/metrics", get(metrics_endpoint))
-            .route("/auth/token", post(create_token));
+            .route("/auth/token", post(create_token))
+            .route("/auth/oauth/authorize", get(oauth_authorize))
+            .route("/auth/oauth/callback", get(oauth_callback))
+            .route("/auth/oauth/refresh", post(oauth_refresh));
 
         // Combine public and protected routes
         let mut router = Router::new()
