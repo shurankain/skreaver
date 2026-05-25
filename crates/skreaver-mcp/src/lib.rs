@@ -57,6 +57,7 @@ pub mod elicitation;
 pub mod error;
 pub mod server;
 pub mod server_card;
+pub mod task_tools;
 pub mod tasks;
 
 // Bridge module requires client feature

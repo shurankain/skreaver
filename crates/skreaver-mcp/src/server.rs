@@ -213,6 +213,82 @@ impl McpServer {
 
         serde_json::to_string_pretty(&tool_list).unwrap_or_else(|_| "[]".to_string())
     }
+
+    // --- Task tools (SEP-1686) ---
+
+    /// Create a new long-running task
+    #[tool(
+        name = "create_task",
+        description = "Create a new long-running task. Returns the task object with an ID for polling."
+    )]
+    async fn create_task(
+        &self,
+        request: Parameters<crate::task_tools::CreateTaskParams>,
+    ) -> Result<String, String> {
+        let task_id = self.task_manager.create_task(request.0.ttl_ms).await;
+        let task = self
+            .task_manager
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string_pretty(&task).map_err(|e| e.to_string())
+    }
+
+    /// Get the current state of a task
+    #[tool(
+        name = "get_task",
+        description = "Get the current state of a task by its ID. Use this to poll for completion."
+    )]
+    async fn get_task_tool(
+        &self,
+        request: Parameters<crate::task_tools::GetTaskParams>,
+    ) -> Result<String, String> {
+        let task = self
+            .task_manager
+            .get_task(&request.0.task_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string_pretty(&task).map_err(|e| e.to_string())
+    }
+
+    /// Cancel a running task
+    #[tool(
+        name = "cancel_task",
+        description = "Cancel a running task. Returns the updated task object."
+    )]
+    async fn cancel_task(
+        &self,
+        request: Parameters<crate::task_tools::CancelTaskParams>,
+    ) -> Result<String, String> {
+        let task = self
+            .task_manager
+            .cancel(&request.0.task_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string_pretty(&task).map_err(|e| e.to_string())
+    }
+
+    /// List tasks with pagination
+    #[tool(
+        name = "list_tasks",
+        description = "List tasks with optional pagination. Returns active and recent tasks."
+    )]
+    async fn list_tasks(
+        &self,
+        request: Parameters<crate::task_tools::ListTasksParams>,
+    ) -> Result<String, String> {
+        let limit = request.0.limit.unwrap_or(20).min(100);
+        let cursor = request.0.cursor.as_deref();
+        let (tasks, next_cursor) = self.task_manager.list_tasks(cursor, limit).await;
+        let active = self.task_manager.active_count().await;
+
+        let response = crate::task_tools::ListTasksResponse {
+            tasks,
+            next_cursor,
+            total_active: active,
+        };
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
 }
 
 /// Implement ServerHandler trait for MCP protocol (2025-11-25 spec)
