@@ -362,6 +362,54 @@ impl McpTaskManager {
     pub async fn total_count(&self) -> usize {
         self.tasks.read().await.len()
     }
+
+    /// Request elicitation (user input) for a task.
+    ///
+    /// Transitions the task to `InputRequired`, calls the handler,
+    /// then transitions back to `Working` on accept or fails the task
+    /// on decline/cancel.
+    pub async fn request_elicitation(
+        &self,
+        task_id: &str,
+        request: crate::elicitation::ElicitationRequest,
+        handler: &dyn crate::elicitation::ElicitationHandler,
+    ) -> McpResult<crate::elicitation::ElicitationResponse> {
+        // Transition to InputRequired
+        self.update_status(
+            task_id,
+            McpTaskStatus::InputRequired,
+            Some(request.message.clone()),
+        )
+        .await?;
+
+        // Call the handler
+        let response = handler.request_input(&request).await?;
+
+        match response.action {
+            crate::elicitation::ElicitationAction::Accept => {
+                // Resume task
+                self.update_status(
+                    task_id,
+                    McpTaskStatus::Working,
+                    Some("Input received".into()),
+                )
+                .await?;
+                Ok(response)
+            }
+            crate::elicitation::ElicitationAction::Decline => {
+                self.fail(task_id, "Elicitation declined by user").await?;
+                Err(McpError::ElicitationDeclined(
+                    "User declined the request".into(),
+                ))
+            }
+            crate::elicitation::ElicitationAction::Cancel => {
+                self.fail(task_id, "Elicitation cancelled by user").await?;
+                Err(McpError::ElicitationCancelled(
+                    "User cancelled the request".into(),
+                ))
+            }
+        }
+    }
 }
 
 impl Default for McpTaskManager {

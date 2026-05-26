@@ -300,6 +300,38 @@ impl ElicitationSchemaBuilder {
     }
 }
 
+/// Handler for responding to elicitation requests.
+///
+/// Implement this trait to provide user input when an MCP server
+/// requests it during execution. Similar to the `ApprovalHook` pattern
+/// in skreaver-guardrails.
+///
+/// The handler is called when a task transitions to `InputRequired`
+/// and an elicitation request is issued.
+#[async_trait::async_trait]
+pub trait ElicitationHandler: Send + Sync {
+    /// Request input from the user.
+    ///
+    /// Returns `Accept` with user data, `Decline`, or `Cancel`.
+    async fn request_input(
+        &self,
+        request: &ElicitationRequest,
+    ) -> Result<ElicitationResponse, crate::error::McpError>;
+}
+
+/// A default handler that automatically declines all elicitation requests.
+pub struct AutoDeclineHandler;
+
+#[async_trait::async_trait]
+impl ElicitationHandler for AutoDeclineHandler {
+    async fn request_input(
+        &self,
+        _request: &ElicitationRequest,
+    ) -> Result<ElicitationResponse, crate::error::McpError> {
+        Ok(ElicitationResponse::decline())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

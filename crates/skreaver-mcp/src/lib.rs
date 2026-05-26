@@ -75,8 +75,8 @@ pub use tasks::{McpTask, McpTaskManager, McpTaskStatus};
 
 // Elicitation re-exports (2025-11-25 spec)
 pub use elicitation::{
-    ElicitationAction, ElicitationMode, ElicitationRequest, ElicitationResponse,
-    ElicitationSchemaBuilder,
+    AutoDeclineHandler, ElicitationAction, ElicitationHandler, ElicitationMode, ElicitationRequest,
+    ElicitationResponse, ElicitationSchemaBuilder,
 };
 
 #[cfg(feature = "client")]
