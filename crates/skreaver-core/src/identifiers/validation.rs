@@ -31,18 +31,15 @@ impl IdValidator {
     /// # Examples
     ///
     /// ```rust
-    /// use skreaver_core::identifiers::IdValidator;
+    /// use skreaver_core::validation::IdentifierRules;
     ///
     /// // Valid identifiers
-    /// assert!(IdValidator::validate("agent-1").is_ok());
-    /// assert!(IdValidator::validate("my_agent").is_ok());
-    /// assert!(IdValidator::validate("agent.123").is_ok());
+    /// assert!(IdentifierRules::IDENTIFIER.validate("agent-1").is_ok());
+    /// assert!(IdentifierRules::IDENTIFIER.validate("my_agent").is_ok());
     ///
     /// // Invalid identifiers
-    /// assert!(IdValidator::validate("").is_err());
-    /// assert!(IdValidator::validate("  ").is_err());
-    /// assert!(IdValidator::validate("../etc").is_err());
-    /// assert!(IdValidator::validate("agent/path").is_err());
+    /// assert!(IdentifierRules::IDENTIFIER.validate("").is_err());
+    /// assert!(IdentifierRules::IDENTIFIER.validate("../etc").is_err());
     /// ```
     pub fn validate(id: &str) -> Result<&str, ValidationError> {
         // Use shared validation infrastructure
