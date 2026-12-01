@@ -232,6 +232,17 @@ impl BackpressureManager {
 
     /// Process the next request for an agent using queued input
     ///
+    /// Waits for a per-agent permit and then a global permit, dequeues the
+    /// highest-priority request and processes it in a background task that
+    /// holds both permits until processing finishes. The configured
+    /// concurrency limits therefore bound the work that is actually running.
+    ///
+    /// Callers make one call per queued request. Waiting for capacity, rather
+    /// than giving up when none is free, means every queued request is picked
+    /// up as soon as a permit is released instead of sitting in the queue until
+    /// it times out. The per-agent permit is taken first, so a call never holds
+    /// a global permit while it waits for a busy agent.
+    ///
     /// SECURITY: Acquires permits BEFORE dequeuing requests to prevent TOCTOU race
     /// conditions that could cause priority inversion or request starvation.
     pub async fn process_next_queued_request<F, Fut>(
@@ -243,35 +254,24 @@ impl BackpressureManager {
         F: FnOnce(String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = String> + Send + 'static,
     {
-        // SECURITY FIX: Acquire permits BEFORE dequeuing to prevent TOCTOU race
-        // This ensures we have capacity before removing from queue, avoiding
-        // priority inversion when requeuing on permit failure.
-
-        // Try to acquire global permit first
-        let _global_permit = self.global_semaphore.try_acquire().ok()?;
-
-        // Get local semaphore and try to acquire permit
+        // SECURITY FIX: Acquire permits BEFORE dequeuing to prevent TOCTOU race.
+        // A request stays in the queue, in priority order, until there is
+        // capacity to run it.
         let local_semaphore = {
             let queues = self.agent_queues.read().await;
-            let queue = queues.get(agent_id)?;
-            if queue.queue.is_empty() {
-                return None;
-            }
-            Arc::clone(&queue.semaphore)
+            Arc::clone(&queues.get(agent_id)?.semaphore)
         };
+        let local_permit = local_semaphore.acquire_owned().await.ok()?;
+        let global_permit = Arc::clone(&self.global_semaphore)
+            .acquire_owned()
+            .await
+            .ok()?;
 
-        let _local_permit = local_semaphore.try_acquire().ok()?;
-
-        // Now that we have both permits, safely dequeue the request
+        // Now that we have both permits, safely dequeue the request. The queue
+        // can be empty here when other calls took the requests or they expired.
         let (request, tx, input) = {
             let mut queues = self.agent_queues.write().await;
             let queue = queues.get_mut(agent_id)?;
-
-            if queue.queue.is_empty() {
-                // Queue emptied between read lock and write lock - rare but possible
-                return None;
-            }
-
             let (request, tx) = queue.queue.pop_front()?;
             let input = request.input.clone().unwrap_or_default();
             (request, tx, input)
@@ -317,8 +317,9 @@ impl BackpressureManager {
         let agent_queues = Arc::clone(&self.agent_queues);
         let processing_timeout = self.config.processing_timeout;
 
-        // Process request in background
+        // Process request in background, holding both permits until it is done
         tokio::spawn(async move {
+            let _permits = (local_permit, global_permit);
             let start_time = Instant::now();
 
             // Execute with timeout
@@ -380,7 +381,7 @@ impl BackpressureManager {
         };
 
         // Acquire permits
-        let _global_permit = match self.global_semaphore.try_acquire() {
+        let global_permit = match Arc::clone(&self.global_semaphore).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 // Global capacity exhausted, requeue the request
@@ -394,7 +395,7 @@ impl BackpressureManager {
             }
         };
 
-        let _local_permit = match semaphore.try_acquire() {
+        let local_permit = match semaphore.try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
                 // Local capacity exhausted, requeue the request
@@ -448,8 +449,9 @@ impl BackpressureManager {
         let agent_queues = Arc::clone(&self.agent_queues);
         let processing_timeout = self.config.processing_timeout;
 
-        // Process request in background
+        // Process request in background, holding both permits until it is done
         tokio::spawn(async move {
+            let _permits = (local_permit, global_permit);
             let start_time = Instant::now();
 
             // Execute with timeout
@@ -617,6 +619,7 @@ impl Drop for BackpressureManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use tokio::time::sleep;
 
     #[tokio::test]
@@ -840,5 +843,88 @@ mod tests {
         // Verify rejection was counted
         let metrics = manager.get_agent_metrics("test-agent").await.unwrap();
         assert_eq!(metrics.total_rejections, 1);
+    }
+
+    /// Queue each `(agent, input)` and process it the way the HTTP handler
+    /// does, returning the results and the peak number of concurrent processors
+    async fn run_tracked(
+        manager: &Arc<BackpressureManager>,
+        requests: &[(&str, &str)],
+    ) -> (Vec<Result<String, BackpressureError>>, usize) {
+        let running = Arc::new(AtomicUsize::new(0));
+        let max_running = Arc::new(AtomicUsize::new(0));
+        let mut receivers = Vec::new();
+
+        for (agent, input) in requests {
+            let (_id, rx) = manager
+                .queue_request_with_input(
+                    agent.to_string(),
+                    input.to_string(),
+                    RequestPriority::Normal,
+                    None,
+                )
+                .await
+                .unwrap();
+            receivers.push(rx);
+
+            let manager = Arc::clone(manager);
+            let agent = agent.to_string();
+            let running = Arc::clone(&running);
+            let max_running = Arc::clone(&max_running);
+            tokio::spawn(async move {
+                manager
+                    .process_next_queued_request(&agent, move |input| async move {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_running.fetch_max(now, Ordering::SeqCst);
+                        sleep(Duration::from_millis(50)).await;
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        input
+                    })
+                    .await;
+            });
+        }
+
+        let mut results = Vec::new();
+        for rx in receivers {
+            results.push(rx.await.unwrap());
+        }
+        (results, max_running.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn test_agent_concurrency_limit_is_enforced() {
+        let config = BackpressureConfig {
+            mode: BackpressureMode::Static,
+            max_concurrent_requests: ConcurrencyLimit::new(1).unwrap(),
+            ..BackpressureConfig::default()
+        };
+        let manager = Arc::new(BackpressureManager::new(config));
+
+        let (results, max_running) =
+            run_tracked(&manager, &[("agent", "first"), ("agent", "second")]).await;
+
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(max_running, 1);
+    }
+
+    #[tokio::test]
+    async fn test_global_limit_does_not_strand_other_agents() {
+        let config = BackpressureConfig {
+            mode: BackpressureMode::Static,
+            global_max_concurrent: ConcurrencyLimit::new(1).unwrap(),
+            ..BackpressureConfig::default()
+        };
+        let manager = Arc::new(BackpressureManager::new(config));
+
+        // The second agent waits for the first to release the global permit
+        // and is then processed, rather than left queued until it times out
+        let (results, max_running) =
+            run_tracked(&manager, &[("agent-a", "first"), ("agent-b", "second")]).await;
+
+        assert_eq!(
+            results.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        assert_eq!(max_running, 1);
     }
 }

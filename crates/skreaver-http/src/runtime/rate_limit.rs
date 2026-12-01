@@ -2,22 +2,44 @@
 //!
 //! This module provides rate limiting middleware for the HTTP runtime,
 //! protecting against abuse and ensuring fair usage of agent resources.
+//!
+//! Three limits apply:
+//! - per client IP and global, checked by [`rate_limit_middleware`] before authentication
+//! - per authenticated user, checked by the authentication middleware once the caller is known
 
+use axum::{
+    Json,
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderValue, StatusCode, header::RETRY_AFTER},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
 use governor::{
     Quota, RateLimiter,
     clock::{Clock, DefaultClock},
     state::{InMemoryState, NotKeyed, keyed::DefaultKeyedStateStore},
 };
 use serde::Serialize;
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 use tokio::sync::RwLock;
 
 /// Rate limiter for global requests
 pub type GlobalRateLimiter = RateLimiter<NotKeyed, InMemoryState, DefaultClock>;
 
-/// Rate limiter for per-IP requests  
-pub type IpRateLimiter =
-    RateLimiter<std::net::IpAddr, DefaultKeyedStateStore<std::net::IpAddr>, DefaultClock>;
+/// Rate limiter for per-IP requests
+pub type IpRateLimiter = RateLimiter<IpAddr, DefaultKeyedStateStore<IpAddr>, DefaultClock>;
+
+/// Number of IP checks between two sweeps of stale per-IP limiter state
+const IP_LIMITER_CLEANUP_INTERVAL: u64 = 10_000;
 
 /// Rate limiting configuration with compile-time guarantees of non-zero values
 #[derive(Debug, Clone)]
@@ -122,11 +144,13 @@ struct UserLimiterEntry {
 ///
 /// SECURITY: User limiters are bounded to prevent memory exhaustion DoS attacks.
 /// Entries expire after `user_limiter_ttl_secs` of inactivity and are evicted
-/// when the map exceeds `max_user_limiters`.
+/// when the map exceeds `max_user_limiters`. Per-IP state is swept periodically
+/// so it only holds addresses seen within the current quota window.
 pub struct RateLimitState {
     pub global_limiter: GlobalRateLimiter,
     pub ip_limiter: IpRateLimiter,
     user_limiters: Arc<RwLock<HashMap<String, UserLimiterEntry>>>,
+    ip_checks: AtomicU64,
     pub config: RateLimitConfig,
 }
 
@@ -136,6 +160,36 @@ pub struct RateLimitError {
     pub error: String,
     pub message: String,
     pub retry_after: u64, // Seconds until next request is allowed
+}
+
+impl RateLimitError {
+    fn new(error: &str, message: &str, retry_after: u64) -> Self {
+        Self {
+            error: error.to_string(),
+            message: message.to_string(),
+            retry_after,
+        }
+    }
+}
+
+impl IntoResponse for RateLimitError {
+    fn into_response(self) -> Response {
+        // Clients should wait at least one second before retrying
+        let retry_after = HeaderValue::from(self.retry_after.max(1));
+        let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(self)).into_response();
+        response.headers_mut().insert(RETRY_AFTER, retry_after);
+        response
+    }
+}
+
+fn record_rate_limited(limit_type: &str) {
+    if let Some(registry) = skreaver_observability::get_metrics_registry() {
+        registry
+            .core_metrics()
+            .security_rate_limit_exceeded_total
+            .with_label_values(&[limit_type])
+            .inc();
+    }
 }
 
 impl RateLimitState {
@@ -156,6 +210,7 @@ impl RateLimitState {
             global_limiter,
             ip_limiter,
             user_limiters: Arc::new(RwLock::new(HashMap::new())),
+            ip_checks: AtomicU64::new(0),
             config,
         }
     }
@@ -265,97 +320,78 @@ impl RateLimitState {
         }
     }
 
-    /// Check if a request should be rate limited
-    pub async fn check_rate_limit(
-        &self,
-        client_ip: std::net::IpAddr,
-        user_id: Option<&str>,
-    ) -> Result<(), RateLimitError> {
-        // Check global rate limit
-        if let Err(not_until) = self.global_limiter.check() {
-            // Record global rate limit exceeded metric
-            if let Some(registry) = skreaver_observability::get_metrics_registry() {
-                registry
-                    .core_metrics()
-                    .security_rate_limit_exceeded_total
-                    .with_label_values(&["global"])
-                    .inc();
-            }
-
-            let retry_after = not_until
-                .wait_time_from(DefaultClock::default().now())
-                .as_secs();
-            return Err(RateLimitError {
-                error: "global_rate_limit_exceeded".to_string(),
-                message: "Global rate limit exceeded. Please try again later.".to_string(),
-                retry_after,
-            });
+    /// Check the per-IP limit, when the client address is known, and the global limit
+    ///
+    /// The per-IP limit is checked first, so a single address cannot use up
+    /// the global quota once it is over its own limit.
+    pub fn check_ip(&self, client_ip: Option<IpAddr>) -> Result<(), RateLimitError> {
+        let checks = self.ip_checks.fetch_add(1, Ordering::Relaxed) + 1;
+        if checks % IP_LIMITER_CLEANUP_INTERVAL == 0 {
+            self.ip_limiter.retain_recent();
+            self.ip_limiter.shrink_to_fit();
         }
 
-        // Check per-IP rate limit
-        if let Err(not_until) = self.ip_limiter.check_key(&client_ip) {
-            // Record IP rate limit exceeded metric
-            if let Some(registry) = skreaver_observability::get_metrics_registry() {
-                registry
-                    .core_metrics()
-                    .security_rate_limit_exceeded_total
-                    .with_label_values(&["ip"])
-                    .inc();
-            }
-
-            let retry_after = not_until
-                .wait_time_from(DefaultClock::default().now())
-                .as_secs();
-            return Err(RateLimitError {
-                error: "ip_rate_limit_exceeded".to_string(),
-                message: "IP rate limit exceeded. Please try again later.".to_string(),
-                retry_after,
-            });
-        }
-
-        // Check per-user rate limit if authenticated
-        if let Some(user_id) = user_id {
-            let user_limiter = self.get_user_limiter(user_id).await;
-            if let Err(not_until) = user_limiter.check() {
-                // Record user rate limit exceeded metric
-                if let Some(registry) = skreaver_observability::get_metrics_registry() {
-                    registry
-                        .core_metrics()
-                        .security_rate_limit_exceeded_total
-                        .with_label_values(&["user"])
-                        .inc();
-                }
-
-                // HIGH-6: Track violations and downgrade priority for repeat offenders
-                {
-                    let mut user_limiters = self.user_limiters.write().await;
-                    if let Some(entry) = user_limiters.get_mut(user_id) {
-                        entry.violation_count = entry.violation_count.saturating_add(1);
-
-                        // Downgrade to Suspicious after 5 violations
-                        if entry.violation_count >= 5 && entry.priority != UserPriority::System {
-                            entry.priority = UserPriority::Suspicious;
-                            tracing::info!(
-                                "User {} downgraded to Suspicious priority after {} violations",
-                                user_id,
-                                entry.violation_count
-                            );
-                        }
-                    }
-                }
-
-                let retry_after = not_until
+        if let Some(client_ip) = client_ip
+            && let Err(not_until) = self.ip_limiter.check_key(&client_ip)
+        {
+            record_rate_limited("ip");
+            return Err(RateLimitError::new(
+                "ip_rate_limit_exceeded",
+                "IP rate limit exceeded. Please try again later.",
+                not_until
                     .wait_time_from(DefaultClock::default().now())
-                    .as_secs();
-                return Err(RateLimitError {
-                    error: "user_rate_limit_exceeded".to_string(),
-                    message: "User rate limit exceeded. Please try again later.".to_string(),
-                    retry_after,
-                });
-            }
+                    .as_secs(),
+            ));
+        }
+
+        if let Err(not_until) = self.global_limiter.check() {
+            record_rate_limited("global");
+            return Err(RateLimitError::new(
+                "global_rate_limit_exceeded",
+                "Global rate limit exceeded. Please try again later.",
+                not_until
+                    .wait_time_from(DefaultClock::default().now())
+                    .as_secs(),
+            ));
         }
 
         Ok(())
+    }
+
+    /// Check the per-user limit for an authenticated principal
+    pub async fn check_user(&self, user_id: &str) -> Result<(), RateLimitError> {
+        let user_limiter = self.get_user_limiter(user_id).await;
+        let Err(not_until) = user_limiter.check() else {
+            return Ok(());
+        };
+
+        record_rate_limited("user");
+
+        // HIGH-6: Track violations and downgrade priority for repeat offenders
+        {
+            let mut user_limiters = self.user_limiters.write().await;
+            if let Some(entry) = user_limiters.get_mut(user_id) {
+                entry.violation_count = entry.violation_count.saturating_add(1);
+
+                // Downgrade to Suspicious after 5 violations
+                if entry.violation_count >= 5 && entry.priority != UserPriority::System {
+                    entry.priority = UserPriority::Suspicious;
+                    tracing::info!(
+                        "User {} downgraded to Suspicious priority after {} violations",
+                        user_id,
+                        entry.violation_count
+                    );
+                }
+            }
+        }
+
+        Err(RateLimitError::new(
+            "user_rate_limit_exceeded",
+            "User rate limit exceeded. Please try again later.",
+            not_until
+                .wait_time_from(DefaultClock::default().now())
+                .as_secs(),
+        ))
     }
 }
 
@@ -364,10 +400,48 @@ pub fn create_rate_limit_state(config: RateLimitConfig) -> Arc<RateLimitState> {
     Arc::new(RateLimitState::new(config))
 }
 
+/// Middleware that enforces the per-IP and global rate limits
+///
+/// The client address comes from axum's [`ConnectInfo`], which is only present
+/// when the server is started with
+/// `into_make_service_with_connect_info::<SocketAddr>()`. Without it the
+/// per-IP limit is skipped and only the global limit applies. Forwarding
+/// headers such as `X-Forwarded-For` are deliberately not trusted, since any
+/// client can set them.
+///
+/// The state is also stored in request extensions, so the authentication
+/// middleware can apply the per-user limit once the caller is known.
+pub async fn rate_limit_middleware(
+    State(state): State<Arc<RateLimitState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let client_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+
+    if let Err(error) = state.check_ip(client_ip) {
+        return error.into_response();
+    }
+
+    request.extensions_mut().insert(state);
+    next.run(request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
+
+    /// Two requests per minute per IP and per user
+    fn tight_config() -> RateLimitConfig {
+        RateLimitConfig::new(
+            NonZeroU32::new(100).unwrap(),
+            NonZeroU32::new(2).unwrap(),
+            NonZeroU32::new(2).unwrap(),
+        )
+    }
 
     #[tokio::test]
     async fn test_rate_limit_creation() {
@@ -381,8 +455,69 @@ mod tests {
 
         // Test successful request
         let client_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
-        let result = state.check_rate_limit(client_ip, None).await;
-        assert!(result.is_ok());
+        assert!(state.check_ip(Some(client_ip)).is_ok());
+        assert!(state.check_user("test-user").await.is_ok());
+    }
+
+    #[test]
+    fn test_ip_limit_is_enforced_per_address() {
+        let state = RateLimitState::new(tight_config());
+        let first = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let second = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+        assert!(state.check_ip(Some(first)).is_ok());
+        assert!(state.check_ip(Some(first)).is_ok());
+        let error = state.check_ip(Some(first)).unwrap_err();
+        assert_eq!(error.error, "ip_rate_limit_exceeded");
+
+        // Other addresses keep their own quota
+        assert!(state.check_ip(Some(second)).is_ok());
+    }
+
+    #[test]
+    fn test_unknown_address_skips_ip_limit() {
+        let state = RateLimitState::new(tight_config());
+        for _ in 0..10 {
+            assert!(state.check_ip(None).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_global_limit_is_enforced() {
+        let config = RateLimitConfig::new(
+            NonZeroU32::new(3).unwrap(),
+            NonZeroU32::new(100).unwrap(),
+            NonZeroU32::new(100).unwrap(),
+        );
+        let state = RateLimitState::new(config);
+
+        for _ in 0..3 {
+            assert!(state.check_ip(None).is_ok());
+        }
+        let error = state.check_ip(None).unwrap_err();
+        assert_eq!(error.error, "global_rate_limit_exceeded");
+    }
+
+    #[tokio::test]
+    async fn test_user_limit_is_enforced() {
+        let state = RateLimitState::new(tight_config());
+
+        assert!(state.check_user("alice").await.is_ok());
+        assert!(state.check_user("alice").await.is_ok());
+        let error = state.check_user("alice").await.unwrap_err();
+        assert_eq!(error.error, "user_rate_limit_exceeded");
+
+        // Other users keep their own quota
+        assert!(state.check_user("bob").await.is_ok());
+    }
+
+    #[test]
+    fn test_rate_limit_error_response() {
+        let response =
+            RateLimitError::new("ip_rate_limit_exceeded", "slow down", 0).into_response();
+
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[RETRY_AFTER], "1");
     }
 
     #[test]

@@ -11,7 +11,6 @@ use skreaver::{
 };
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tower_http::cors::CorsLayer;
 
 /// Example agent that processes various types of requests
 struct HttpDemoAgent {
@@ -164,7 +163,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     // Create router with CORS support
-    let app = runtime.router().layer(CorsLayer::permissive());
+    // The router applies the CORS policy from the runtime configuration
+    let app = runtime.router();
 
     // Start server
     let listener = TcpListener::bind("0.0.0.0:3000").await?;

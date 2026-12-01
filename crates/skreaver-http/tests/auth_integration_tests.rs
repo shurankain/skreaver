@@ -317,28 +317,62 @@ async fn test_protected_endpoints_reject_invalid_api_key() {
 }
 
 #[tokio::test]
-async fn test_auth_token_endpoint_is_public() {
+async fn test_auth_token_endpoint_requires_auth() {
     let app = create_test_app();
 
-    // The /auth/token endpoint should be public (no auth required)
+    // Anonymous callers must not be able to mint tokens
     let response = app
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/auth/token")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"user_id":"test","permissions":["read"]}"#))
+                .body(Body::from(r#"{"user_id":"test","permissions":["admin"]}"#))
                 .unwrap(),
         )
         .await
         .unwrap();
 
-    // Should not be UNAUTHORIZED (it's public)
-    assert_ne!(
+    assert_eq!(
         response.status(),
         StatusCode::UNAUTHORIZED,
-        "/auth/token should be accessible without authentication"
+        "/auth/token should require authentication"
     );
+}
+
+#[tokio::test]
+async fn test_auth_token_exchanges_api_key_within_its_permissions() {
+    let registry = InMemoryToolRegistry::new();
+    let runtime = HttpAgentRuntime::new(registry);
+
+    let api_key = runtime
+        .api_key_manager
+        .generate("Viewer Key".to_string(), vec![skreaver_core::Role::Viewer])
+        .await
+        .expect("Failed to generate API key");
+
+    let app = runtime.router_with_config(HttpRuntimeConfig::default());
+
+    let token_request = |body: &'static str| {
+        Request::builder()
+            .method("POST")
+            .uri("/auth/token")
+            .header("X-API-Key", api_key.expose_key())
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // A viewer key can get a read-only token for itself
+    let response = app.clone().oneshot(token_request("{}")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // but cannot grant itself write access
+    let response = app
+        .oneshot(token_request(r#"{"permissions":["read","write"]}"#))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

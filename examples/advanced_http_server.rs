@@ -187,11 +187,10 @@ fn print_auth_examples() {
     println!("        http://localhost:3000/agents");
     println!();
 
-    println!("   # Create new JWT token");
-    println!("   curl -X POST -H \"Content-Type: application/json\" \\");
-    println!(
-        "        -d '{{\"user_id\": \"my-user\", \"permissions\": [\"read\", \"write\"]}}' \\"
-    );
+    println!("   # Exchange an API key for a JWT with a subset of the key's permissions");
+    println!("   curl -X POST -H \"X-API-Key: sk-test-key-123\" \\");
+    println!("        -H \"Content-Type: application/json\" \\");
+    println!("        -d '{{\"permissions\": [\"read\"]}}' \\");
     println!("        http://localhost:3000/auth/token");
 }
 
@@ -285,17 +284,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("📍 Available Endpoints:");
     println!("  Public:");
     println!("    GET  /health                           - Health check");
-    println!("    POST /auth/token                       - Create JWT token");
     println!("    GET  /docs                             - Interactive API docs");
     println!("    GET  /api-docs/openapi.json           - OpenAPI specification");
     println!();
     println!("  Protected (requires authentication):");
-    println!("    GET    /agents                         - List all agents");
-    println!("    GET    /agents/:id/status             - Get agent status");
-    println!("    POST   /agents/:id/observe            - Send observation to agent");
-    println!("    GET    /agents/:id/stream             - Stream agent execution (SSE)");
-    println!("    DELETE /agents/:id                    - Remove agent");
-    println!("    POST   /agents                        - Create new agent (not implemented)");
+    println!("    POST   /auth/token                    - Exchange an API key for a JWT");
+    println!("    GET    /agents                         - List all agents (read)");
+    println!("    GET    /agents/:id/status             - Get agent status (read)");
+    println!("    POST   /agents/:id/observe            - Send observation to agent (write)");
+    println!("    GET    /agents/:id/stream             - Stream agent execution, SSE (write)");
+    println!("    DELETE /agents/:id                    - Remove agent (write)");
+    println!("    POST   /agents                        - Create new agent (write)");
     println!();
 
     print_auth_examples();
@@ -349,6 +348,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Ready to serve requests! 🎯");
 
-    axum::serve(listener, app).await?;
+    // Client addresses are needed for per-IP rate and connection limits
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

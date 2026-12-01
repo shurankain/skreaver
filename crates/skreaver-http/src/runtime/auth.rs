@@ -1,15 +1,24 @@
 //! # HTTP Authentication
 //!
-//! This module provides authentication middleware for the HTTP runtime,
-//! supporting JWT tokens and API keys for secure agent access.
+//! This module provides authentication and authorization middleware for the
+//! HTTP runtime, supporting JWT tokens and API keys for secure agent access.
+//!
+//! Every protected route requires a permission:
+//! - [`PERMISSION_READ`] to read agent state and queue metrics
+//! - [`PERMISSION_WRITE`] to create, delete and run agents
+//! - [`PERMISSION_ADMIN`] implies both and allows issuing tokens for other users
+//!
+//! JWTs carry their permissions in the `permissions` claim. API keys get them
+//! from their roles: `Admin` grants all three, `Agent` grants read and write,
+//! `Viewer` grants read, and custom roles grant none.
 
-use crate::runtime::security::SecretKey;
+use crate::runtime::{rate_limit::RateLimitState, security::SecretKey};
 use axum::{
     Json,
     extract::Request,
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use chrono::{Duration, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, TokenData, Validation, decode, encode};
@@ -17,6 +26,13 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use skreaver_core::{ApiKeyConfig, ApiKeyManager, Role};
 use std::sync::Arc;
+
+/// Permission to read agent state, status and queue metrics
+pub const PERMISSION_READ: &str = "read";
+/// Permission to create, delete and run agents
+pub const PERMISSION_WRITE: &str = "write";
+/// Implies every other permission and allows issuing tokens for other users
+pub const PERMISSION_ADMIN: &str = "admin";
 
 /// JWT secret key - REQUIRED in production, fallback only in dev/test
 ///
@@ -193,11 +209,23 @@ pub struct AuthContext {
     pub auth_method: AuthMethod,
 }
 
+impl AuthContext {
+    /// Whether the principal holds `permission`; [`PERMISSION_ADMIN`] implies every permission
+    pub fn has_permission(&self, permission: &str) -> bool {
+        self.permissions
+            .iter()
+            .any(|held| held == permission || held == PERMISSION_ADMIN)
+    }
+}
+
 /// Authentication method used
-#[derive(Debug, Clone)]
+///
+/// The credential itself is deliberately not kept here, so logging an
+/// `AuthContext` cannot leak an API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMethod {
     JWT,
-    ApiKey(String),
+    ApiKey,
 }
 
 /// Error response for authentication failures
@@ -237,36 +265,91 @@ pub fn validate_jwt_token(token: &str) -> Result<TokenData<Claims>, jsonwebtoken
     decode::<Claims>(token, &decoding_key, &validation)
 }
 
+fn auth_error(
+    status: StatusCode,
+    error: &str,
+    message: impl Into<String>,
+) -> (StatusCode, Json<AuthError>) {
+    (
+        status,
+        Json(AuthError {
+            error: error.to_string(),
+            message: message.into(),
+        }),
+    )
+}
+
+fn record_auth_attempt(result: &str) {
+    if let Some(registry) = skreaver_observability::get_metrics_registry() {
+        registry
+            .core_metrics()
+            .security_auth_attempts_total
+            .with_label_values(&[result])
+            .inc();
+    }
+}
+
+/// HTTP permissions granted to an API key holding `roles`
+fn permissions_for_roles(roles: &[Role]) -> Vec<String> {
+    let mut permissions: Vec<String> = Vec::new();
+    for role in roles {
+        let granted: &[&str] = match role {
+            Role::Admin => &[PERMISSION_READ, PERMISSION_WRITE, PERMISSION_ADMIN],
+            Role::Agent => &[PERMISSION_READ, PERMISSION_WRITE],
+            Role::Viewer => &[PERMISSION_READ],
+            Role::Custom(_) => &[],
+        };
+        for permission in granted {
+            if !permissions.iter().any(|held| held == permission) {
+                permissions.push((*permission).to_string());
+            }
+        }
+    }
+    permissions
+}
+
+async fn authenticate_api_key(
+    api_key_manager: &ApiKeyManager,
+    api_key: &str,
+) -> Result<AuthContext, (StatusCode, Json<AuthError>)> {
+    match api_key_manager.authenticate(api_key).await {
+        Ok(principal) => {
+            record_auth_attempt("success");
+            Ok(AuthContext {
+                user_id: principal.id,
+                permissions: permissions_for_roles(&principal.roles),
+                auth_method: AuthMethod::ApiKey,
+            })
+        }
+        Err(_) => {
+            record_auth_attempt("failure");
+            Err(auth_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_api_key",
+                "Invalid or revoked API key",
+            ))
+        }
+    }
+}
+
 /// Extract auth context from request headers
 pub async fn extract_auth_context(
     headers: &HeaderMap,
     api_key_manager: &ApiKeyManager,
 ) -> Result<AuthContext, (StatusCode, Json<AuthError>)> {
-    // Check for Authorization header
     if let Some(auth_header) = headers.get(AUTHORIZATION) {
         let auth_str = auth_header.to_str().map_err(|_| {
-            (
+            auth_error(
                 StatusCode::BAD_REQUEST,
-                Json(AuthError {
-                    error: "invalid_header".to_string(),
-                    message: "Invalid Authorization header format".to_string(),
-                }),
+                "invalid_header",
+                "Invalid Authorization header format",
             )
         })?;
 
-        // Check Bearer token - could be JWT or API Key
+        // A bearer token is either a JWT or an API key
         if let Some(token) = auth_str.strip_prefix("Bearer ") {
-            // Try JWT first
             if let Ok(token_data) = validate_jwt_token(token) {
-                // Record successful JWT authentication
-                if let Some(registry) = skreaver_observability::get_metrics_registry() {
-                    registry
-                        .core_metrics()
-                        .security_auth_attempts_total
-                        .with_label_values(&["success"])
-                        .inc();
-                }
-
+                record_auth_attempt("success");
                 return Ok(AuthContext {
                     user_id: token_data.claims.sub,
                     permissions: token_data.claims.permissions,
@@ -274,144 +357,35 @@ pub async fn extract_auth_context(
                 });
             }
 
-            // If JWT validation failed, check if it's an API key (starts with sk-)
             if token.starts_with("sk-") {
-                match api_key_manager.authenticate(token).await {
-                    Ok(principal) => {
-                        // Record successful API key authentication
-                        if let Some(registry) = skreaver_observability::get_metrics_registry() {
-                            registry
-                                .core_metrics()
-                                .security_auth_attempts_total
-                                .with_label_values(&["success"])
-                                .inc();
-                        }
-
-                        // Extract permissions from roles
-                        let permissions = principal
-                            .roles
-                            .iter()
-                            .map(|role| format!("{:?}", role).to_lowercase())
-                            .collect();
-
-                        return Ok(AuthContext {
-                            user_id: principal.id,
-                            permissions,
-                            auth_method: AuthMethod::ApiKey(token.to_string()),
-                        });
-                    }
-                    Err(_e) => {
-                        // Record failed API key authentication
-                        if let Some(registry) = skreaver_observability::get_metrics_registry() {
-                            registry
-                                .core_metrics()
-                                .security_auth_attempts_total
-                                .with_label_values(&["failure"])
-                                .inc();
-                        }
-
-                        return Err((
-                            StatusCode::UNAUTHORIZED,
-                            Json(AuthError {
-                                error: "invalid_api_key".to_string(),
-                                message: "Invalid or revoked API key".to_string(),
-                            }),
-                        ));
-                    }
-                }
+                return authenticate_api_key(api_key_manager, token).await;
             }
 
-            // Neither valid JWT nor API key - invalid token
-            if let Some(registry) = skreaver_observability::get_metrics_registry() {
-                registry
-                    .core_metrics()
-                    .security_auth_attempts_total
-                    .with_label_values(&["invalid"])
-                    .inc();
-            }
-
-            return Err((
+            record_auth_attempt("invalid");
+            return Err(auth_error(
                 StatusCode::UNAUTHORIZED,
-                Json(AuthError {
-                    error: "invalid_token".to_string(),
-                    message: "Invalid or expired JWT token or API key".to_string(),
-                }),
+                "invalid_token",
+                "Invalid or expired JWT token or API key",
             ));
         }
     }
 
-    // Check for X-API-Key header
     if let Some(api_key_header) = headers.get("X-API-Key") {
         let api_key = api_key_header.to_str().map_err(|_| {
-            (
+            auth_error(
                 StatusCode::BAD_REQUEST,
-                Json(AuthError {
-                    error: "invalid_header".to_string(),
-                    message: "Invalid X-API-Key header format".to_string(),
-                }),
+                "invalid_header",
+                "Invalid X-API-Key header format",
             )
         })?;
-
-        match api_key_manager.authenticate(api_key).await {
-            Ok(principal) => {
-                // Record successful API key authentication
-                if let Some(registry) = skreaver_observability::get_metrics_registry() {
-                    registry
-                        .core_metrics()
-                        .security_auth_attempts_total
-                        .with_label_values(&["success"])
-                        .inc();
-                }
-
-                // Extract permissions from roles
-                let permissions = principal
-                    .roles
-                    .iter()
-                    .map(|role| format!("{:?}", role).to_lowercase())
-                    .collect();
-
-                return Ok(AuthContext {
-                    user_id: principal.id,
-                    permissions,
-                    auth_method: AuthMethod::ApiKey(api_key.to_string()),
-                });
-            }
-            Err(_e) => {
-                // Record failed API key authentication
-                if let Some(registry) = skreaver_observability::get_metrics_registry() {
-                    registry
-                        .core_metrics()
-                        .security_auth_attempts_total
-                        .with_label_values(&["failure"])
-                        .inc();
-                }
-
-                return Err((
-                    StatusCode::UNAUTHORIZED,
-                    Json(AuthError {
-                        error: "invalid_api_key".to_string(),
-                        message: "Invalid or revoked API key".to_string(),
-                    }),
-                ));
-            }
-        }
+        return authenticate_api_key(api_key_manager, api_key).await;
     }
 
-    // No authentication provided - record as failure
-    if let Some(registry) = skreaver_observability::get_metrics_registry() {
-        registry
-            .core_metrics()
-            .security_auth_attempts_total
-            .with_label_values(&["failure"])
-            .inc();
-    }
-
-    Err((
+    record_auth_attempt("failure");
+    Err(auth_error(
         StatusCode::UNAUTHORIZED,
-        Json(AuthError {
-            error: "authentication_required".to_string(),
-            message: "Authentication is required. Use Authorization header with Bearer token or X-API-Key header".to_string(),
-        }),
+        "authentication_required",
+        "Authentication is required. Use Authorization header with Bearer token or X-API-Key header",
     ))
 }
 
@@ -426,84 +400,76 @@ pub async fn inject_api_key_manager(
     next.run(request).await
 }
 
-/// Middleware to require authentication for protected endpoints
-/// Note: The API key manager should be added to request extensions by inject_api_key_manager middleware
-pub async fn require_auth(
-    mut request: Request,
-    next: Next,
-) -> Result<Response, (StatusCode, Json<AuthError>)> {
-    // Get API key manager from request extensions
+/// Authenticate a request and apply the per-user rate limit
+///
+/// The API key manager and the rate limit state are read from request
+/// extensions, where `inject_api_key_manager` and `rate_limit_middleware` put them.
+async fn authenticate_request(request: &mut Request) -> Result<AuthContext, Response> {
     let api_key_manager = request
         .extensions()
         .get::<Arc<ApiKeyManager>>()
+        .cloned()
         .ok_or_else(|| {
-            (
+            auth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AuthError {
-                    error: "missing_api_key_manager".to_string(),
-                    message: "API key manager not configured".to_string(),
-                }),
+                "missing_api_key_manager",
+                "API key manager not configured",
             )
-        })?
-        .clone();
+            .into_response()
+        })?;
+    let rate_limits = request.extensions().get::<Arc<RateLimitState>>().cloned();
 
-    let auth_context = extract_auth_context(request.headers(), &api_key_manager).await?;
+    let auth_context = extract_auth_context(request.headers(), &api_key_manager)
+        .await
+        .map_err(IntoResponse::into_response)?;
 
-    // Add auth context to request extensions for handlers to access
+    if let Some(rate_limits) = rate_limits {
+        rate_limits
+            .check_user(&auth_context.user_id)
+            .await
+            .map_err(IntoResponse::into_response)?;
+    }
+
+    Ok(auth_context)
+}
+
+/// Middleware that requires an authenticated caller, whatever its permissions
+///
+/// The resulting [`AuthContext`] is added to request extensions for handlers.
+pub async fn require_auth(mut request: Request, next: Next) -> Result<Response, Response> {
+    let auth_context = authenticate_request(&mut request).await?;
     request.extensions_mut().insert(auth_context);
-
     Ok(next.run(request).await)
 }
 
-/// Result type for auth middleware
-type AuthResult = Result<Response, (StatusCode, Json<AuthError>)>;
+/// Middleware that requires the [`PERMISSION_READ`] permission
+pub async fn require_read(request: Request, next: Next) -> Result<Response, Response> {
+    require_permission(PERMISSION_READ, request, next).await
+}
 
-/// Future type for auth middleware
-type AuthFuture = std::pin::Pin<Box<dyn std::future::Future<Output = AuthResult> + Send>>;
+/// Middleware that requires the [`PERMISSION_WRITE`] permission
+pub async fn require_write(request: Request, next: Next) -> Result<Response, Response> {
+    require_permission(PERMISSION_WRITE, request, next).await
+}
 
-/// Middleware to require specific permissions
-pub fn require_permissions(
-    required_permissions: Vec<&'static str>,
-) -> impl Fn(Request, Next) -> AuthFuture + Clone {
-    move |mut request: Request, next: Next| {
-        let required_perms = required_permissions.clone();
-        Box::pin(async move {
-            // Get API key manager from request extensions
-            let api_key_manager = request
-                .extensions()
-                .get::<Arc<ApiKeyManager>>()
-                .ok_or_else(|| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(AuthError {
-                            error: "missing_api_key_manager".to_string(),
-                            message: "API key manager not configured".to_string(),
-                        }),
-                    )
-                })?
-                .clone();
+async fn require_permission(
+    permission: &'static str,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, Response> {
+    let auth_context = authenticate_request(&mut request).await?;
 
-            let auth_context = extract_auth_context(request.headers(), &api_key_manager).await?;
-
-            // Check if user has required permissions
-            let has_permission = required_perms
-                .iter()
-                .all(|perm| auth_context.permissions.contains(&perm.to_string()));
-
-            if !has_permission {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(AuthError {
-                        error: "insufficient_permissions".to_string(),
-                        message: format!("Required permissions: {}", required_perms.join(", ")),
-                    }),
-                ));
-            }
-
-            request.extensions_mut().insert(auth_context);
-            Ok(next.run(request).await)
-        })
+    if !auth_context.has_permission(permission) {
+        return Err(auth_error(
+            StatusCode::FORBIDDEN,
+            "insufficient_permissions",
+            format!("This endpoint requires the '{permission}' permission"),
+        )
+        .into_response());
     }
+
+    request.extensions_mut().insert(auth_context);
+    Ok(next.run(request).await)
 }
 
 #[cfg(test)]
@@ -544,7 +510,44 @@ mod tests {
 
         let auth_context = extract_auth_context(&headers, &manager).await.unwrap();
         assert!(!auth_context.user_id.is_empty());
-        assert!(!auth_context.permissions.is_empty());
+        assert_eq!(auth_context.auth_method, AuthMethod::ApiKey);
+        assert!(auth_context.has_permission(PERMISSION_READ));
+        assert!(auth_context.has_permission(PERMISSION_WRITE));
+        assert!(!auth_context.has_permission(PERMISSION_ADMIN));
+    }
+
+    #[test]
+    fn test_permissions_for_roles() {
+        assert_eq!(permissions_for_roles(&[Role::Viewer]), vec!["read"]);
+        assert_eq!(
+            permissions_for_roles(&[Role::Agent, Role::Viewer]),
+            vec!["read", "write"]
+        );
+        assert_eq!(
+            permissions_for_roles(&[Role::Admin]),
+            vec!["read", "write", "admin"]
+        );
+        assert!(permissions_for_roles(&[Role::Custom("ops".to_string())]).is_empty());
+    }
+
+    #[test]
+    fn test_admin_implies_every_permission() {
+        let admin = AuthContext {
+            user_id: "root".to_string(),
+            permissions: vec![PERMISSION_ADMIN.to_string()],
+            auth_method: AuthMethod::JWT,
+        };
+        assert!(admin.has_permission(PERMISSION_READ));
+        assert!(admin.has_permission(PERMISSION_WRITE));
+        assert!(admin.has_permission("custom"));
+
+        let reader = AuthContext {
+            user_id: "reader".to_string(),
+            permissions: vec![PERMISSION_READ.to_string()],
+            auth_method: AuthMethod::ApiKey,
+        };
+        assert!(reader.has_permission(PERMISSION_READ));
+        assert!(!reader.has_permission(PERMISSION_WRITE));
     }
 
     #[test]

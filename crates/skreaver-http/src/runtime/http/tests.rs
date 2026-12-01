@@ -3,16 +3,21 @@
 //! This module contains comprehensive tests for the HTTP agent runtime,
 //! including route handlers, authentication, and concurrent operations.
 
-use super::HttpAgentRuntime;
+use super::{HttpAgentRuntime, HttpRuntimeConfig};
 use crate::runtime::auth::create_jwt_token;
+use crate::runtime::{config::MaxBodySize, rate_limit::RateLimitConfig};
 use axum::{
     body::Body,
-    http::{Request, StatusCode},
+    extract::ConnectInfo,
+    http::{Request, StatusCode, header},
+    response::Response,
 };
 use serde_json::{Value, json};
 use skreaver_core::InMemoryMemory;
+use skreaver_core::Role;
 use skreaver_core::{Agent, ExecutionResult, MemoryReader, MemoryUpdate, MemoryWriter, ToolCall};
 use skreaver_tools::InMemoryToolRegistry;
+use std::{net::SocketAddr, num::NonZeroU32};
 use tower::ServiceExt;
 
 /// Simple test agent that echoes input
@@ -87,11 +92,76 @@ async fn setup_test_agent(runtime: &HttpAgentRuntime<InMemoryToolRegistry>, agen
 
 /// Helper to create a valid JWT token for testing
 fn create_test_token() -> String {
+    create_token_with(&["read", "write"])
+}
+
+/// Helper to create a JWT carrying exactly `permissions`
+fn create_token_with(permissions: &[&str]) -> String {
     create_jwt_token(
         "test-user".to_string(),
-        vec!["read".to_string(), "write".to_string()],
+        permissions.iter().map(|p| p.to_string()).collect(),
     )
     .unwrap()
+}
+
+/// Helper to create an API key with `role` on the runtime
+async fn create_api_key(runtime: &HttpAgentRuntime<InMemoryToolRegistry>, role: Role) -> String {
+    runtime
+        .api_key_manager
+        .generate("test key".to_string(), vec![role])
+        .await
+        .unwrap()
+        .expose_key()
+        .to_string()
+}
+
+/// Helper to send a token request authenticated with `credential`
+async fn request_token(app: axum::Router, credential: &str, body: Value) -> Response {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/auth/token")
+        .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    app.oneshot(request).await.unwrap()
+}
+
+/// Helper to send a bodiless request with a bearer credential
+async fn send(app: &axum::Router, method: &str, uri: &str, credential: &str) -> Response {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+        .body(Body::empty())
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap()
+}
+
+/// Helper to send a JSON request with a bearer credential
+async fn send_json(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    credential: &str,
+    body: Value,
+) -> Response {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    app.clone().oneshot(request).await.unwrap()
+}
+
+/// Helper to read a JSON response body
+async fn json_body(response: Response) -> Value {
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
 }
 
 #[tokio::test]
@@ -121,31 +191,89 @@ async fn test_health_endpoint() {
 #[tokio::test]
 async fn test_create_token_endpoint() {
     let runtime = create_test_runtime();
+    let api_key = create_api_key(&runtime, Role::Agent).await;
     let app = runtime.router();
 
-    let request_body = json!({
-        "user_id": "test-user",
-        "permissions": ["read", "write"]
-    });
-
-    let request = Request::builder()
-        .method("POST")
-        .uri("/auth/token")
-        .header("content-type", "application/json")
-        .body(Body::from(request_body.to_string()))
-        .unwrap();
-
-    let response = app.oneshot(request).await.unwrap();
+    let response = request_token(app.clone(), &api_key, json!({"permissions": ["read"]})).await;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let json: Value = serde_json::from_slice(&body).unwrap();
-
+    let json = json_body(response).await;
     assert!(json["token"].is_string());
     assert_eq!(json["expires_in"], 86400);
     assert_eq!(json["token_type"], "Bearer");
+
+    // The issued token carries only the requested permission
+    let token = json["token"].as_str().unwrap();
+    assert_eq!(
+        send(&app, "GET", "/agents", token).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, "POST", "/agents", token).await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn test_create_token_defaults_to_caller_identity() {
+    let runtime = create_test_runtime();
+    let api_key = create_api_key(&runtime, Role::Viewer).await;
+    let app = runtime.router();
+
+    let response = request_token(app.clone(), &api_key, json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // A viewer key yields a read-only token
+    let token = json_body(response).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let claims = crate::runtime::auth::validate_jwt_token(&token)
+        .unwrap()
+        .claims;
+    assert_eq!(claims.permissions, vec!["read"]);
+}
+
+#[tokio::test]
+async fn test_create_token_rejects_permission_escalation() {
+    let runtime = create_test_runtime();
+    let api_key = create_api_key(&runtime, Role::Agent).await;
+    let app = runtime.router();
+
+    let response = request_token(app, &api_key, json!({"permissions": ["read", "admin"]})).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(response).await["error"], "permission_not_held");
+}
+
+#[tokio::test]
+async fn test_create_token_rejects_non_admin_jwt() {
+    let runtime = create_test_runtime();
+    let app = runtime.router();
+
+    // A JWT must not be able to mint a fresh token for itself
+    let response = request_token(app, &create_test_token(), json!({})).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(response).await["error"], "api_key_required");
+}
+
+#[tokio::test]
+async fn test_create_token_for_other_user_requires_admin() {
+    let runtime = create_test_runtime();
+    let agent_key = create_api_key(&runtime, Role::Agent).await;
+    let admin_key = create_api_key(&runtime, Role::Admin).await;
+    let app = runtime.router();
+
+    let body = json!({"user_id": "someone-else", "permissions": ["read"]});
+
+    let response = request_token(app.clone(), &agent_key, body.clone()).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await["error"],
+        "cannot_issue_for_other_user"
+    );
+
+    let response = request_token(app, &admin_key, body).await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -834,16 +962,16 @@ async fn test_invalid_api_key() {
 }
 
 #[tokio::test]
-async fn test_create_token_endpoint_public() {
+async fn test_create_token_requires_auth() {
     let runtime = create_test_runtime();
     let app = runtime.router();
 
     let request_body = json!({
         "user_id": "new-user",
-        "permissions": ["read"]
+        "permissions": ["admin"]
     });
 
-    // Token creation should not require auth
+    // Token creation must not be open to anonymous callers
     let request = Request::builder()
         .method("POST")
         .uri("/auth/token")
@@ -852,13 +980,223 @@ async fn test_create_token_endpoint_public() {
         .unwrap();
 
     let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
 
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+#[tokio::test]
+async fn test_read_permission_cannot_run_agents() {
+    let runtime = create_test_runtime();
+    setup_test_agent(&runtime, "test-agent").await;
+    let app = runtime.router();
+    let token = create_token_with(&["read"]);
+
+    assert_eq!(
+        send(&app, "GET", "/agents/test-agent/status", &token)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let denied = [
+        ("POST", "/agents/test-agent/observe"),
+        ("POST", "/agents/test-agent/observe/stream"),
+        ("POST", "/agents/test-agent/batch"),
+        ("GET", "/agents/test-agent/stream?input=hi"),
+        ("DELETE", "/agents/test-agent"),
+    ];
+    for (method, uri) in denied {
+        let response = send_json(&app, method, uri, &token, json!({"input": "hi"})).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {uri} should need the write permission"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_permissions_are_required_for_reads() {
+    let runtime = create_test_runtime();
+    let app = runtime.router();
+    let token = create_token_with(&[]);
+
+    let response = send(&app, "GET", "/agents", &token).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(response).await["error"],
+        "insufficient_permissions"
+    );
+}
+
+#[tokio::test]
+async fn test_per_user_rate_limit() {
+    let config = HttpRuntimeConfig {
+        rate_limit: RateLimitConfig::new(
+            NonZeroU32::new(1000).unwrap(),
+            NonZeroU32::new(1000).unwrap(),
+            NonZeroU32::new(2).unwrap(),
+        ),
+        ..HttpRuntimeConfig::default()
+    };
+    let runtime = HttpAgentRuntime::with_config(InMemoryToolRegistry::new(), config);
+    let app = runtime.router();
+    let token = create_test_token();
+
+    for _ in 0..2 {
+        assert_eq!(
+            send(&app, "GET", "/agents", &token).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    let response = send(&app, "GET", "/agents", &token).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(
+        json_body(response).await["error"],
+        "user_rate_limit_exceeded"
+    );
+}
+
+#[tokio::test]
+async fn test_per_ip_rate_limit_spares_health_checks() {
+    let config = HttpRuntimeConfig {
+        rate_limit: RateLimitConfig::new(
+            NonZeroU32::new(1000).unwrap(),
+            NonZeroU32::new(1).unwrap(),
+            NonZeroU32::new(1000).unwrap(),
+        ),
+        ..HttpRuntimeConfig::default()
+    };
+    let runtime = HttpAgentRuntime::with_config(InMemoryToolRegistry::new(), config);
+    let app = runtime.router();
+
+    let from = |ip: [u8; 4], uri: &str| {
+        Request::builder()
+            .uri(uri)
+            .extension(ConnectInfo(SocketAddr::from((ip, 40000))))
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let first = app
+        .clone()
+        .oneshot(from([10, 0, 0, 1], "/.well-known/mcp.json"))
         .await
         .unwrap();
-    let json: Value = serde_json::from_slice(&body).unwrap();
-    assert!(json["token"].is_string());
+    assert_ne!(first.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let second = app
+        .clone()
+        .oneshot(from([10, 0, 0, 1], "/.well-known/mcp.json"))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(json_body(second).await["error"], "ip_rate_limit_exceeded");
+
+    // Another client keeps its own quota
+    let other = app
+        .clone()
+        .oneshot(from([10, 0, 0, 2], "/.well-known/mcp.json"))
+        .await
+        .unwrap();
+    assert_ne!(other.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Health checks are never rate limited
+    for _ in 0..3 {
+        let health = app
+            .clone()
+            .oneshot(from([10, 0, 0, 1], "/health"))
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn test_body_size_limit_from_config() {
+    let config = HttpRuntimeConfig {
+        max_body_size: MaxBodySize::from_bytes(1024).unwrap(),
+        ..HttpRuntimeConfig::default()
+    };
+    let runtime = HttpAgentRuntime::with_config(InMemoryToolRegistry::new(), config);
+    setup_test_agent(&runtime, "test-agent").await;
+    let app = runtime.router();
+
+    let response = send_json(
+        &app,
+        "POST",
+        "/agents/test-agent/observe",
+        &create_test_token(),
+        json!({"input": "x".repeat(4096)}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn test_restrictive_cors_policy_from_config() {
+    let config = HttpRuntimeConfig::production(vec!["https://app.example.com".to_string()]);
+    let runtime = HttpAgentRuntime::with_config(InMemoryToolRegistry::new(), config);
+    let app = runtime.router();
+
+    let with_origin = |origin: &str| {
+        Request::builder()
+            .uri("/health")
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let allowed = app
+        .clone()
+        .oneshot(with_origin("https://app.example.com"))
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        "https://app.example.com"
+    );
+
+    let denied = app
+        .oneshot(with_origin("https://evil.example"))
+        .await
+        .unwrap();
+    assert!(
+        !denied
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+}
+
+#[tokio::test]
+async fn test_batch_parallel_limit_is_validated() {
+    let runtime = create_test_runtime();
+    setup_test_agent(&runtime, "test-agent").await;
+    let app = runtime.router();
+    let token = create_test_token();
+
+    let response = send_json(
+        &app,
+        "POST",
+        "/agents/test-agent/batch",
+        &token,
+        json!({"inputs": ["a"], "parallel_limit": 0}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(response).await["error"], "invalid_parallel_limit");
+
+    // An oversized limit is capped instead of overflowing the semaphore
+    let response = send_json(
+        &app,
+        "POST",
+        "/agents/test-agent/batch",
+        &token,
+        json!({"inputs": ["a", "b"], "parallel_limit": u64::MAX}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]

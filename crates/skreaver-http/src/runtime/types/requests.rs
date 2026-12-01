@@ -68,14 +68,17 @@ pub struct ObserveRequest {
     pub timeout_seconds: Option<u64>,
 }
 
-/// Request body for creating a JWT token
+/// Request body for exchanging a credential for a JWT
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateTokenRequest {
-    /// User identifier for the token
+    /// User the token is issued for. Defaults to the caller; only admins may name another user.
+    #[serde(default)]
     #[schema(example = "test-user")]
-    pub user_id: String,
-    /// Permissions to grant to the user
-    pub permissions: Vec<String>,
+    pub user_id: Option<String>,
+    /// Permissions to grant. Defaults to the caller's permissions; must be a
+    /// subset of them unless the caller is an admin.
+    #[serde(default)]
+    pub permissions: Option<Vec<String>>,
 }
 
 /// Query parameters for streaming endpoint

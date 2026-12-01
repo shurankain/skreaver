@@ -541,8 +541,22 @@ pub async fn batch_observe_agent<T: ToolRegistry + Clone + Send + Sync>(
         ));
     }
 
-    // Process inputs with semaphore for concurrency control
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(request.parallel_limit));
+    if request.parallel_limit == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "invalid_parallel_limit".to_string(),
+                message: "parallel_limit must be at least 1".to_string(),
+                details: None,
+            }),
+        ));
+    }
+
+    // Process inputs with semaphore for concurrency control. More permits than
+    // inputs are never useful, and the cap keeps a huge client-supplied value
+    // from panicking in `Semaphore::new`.
+    let parallel_limit = request.parallel_limit.min(request.inputs.len());
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(parallel_limit));
     let results = Arc::new(tokio::sync::Mutex::new(vec![
         BatchResult {
             index: 0,

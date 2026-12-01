@@ -51,6 +51,8 @@ pub struct HttpAgentRuntime<T: ToolRegistry> {
     pub api_key_manager: Arc<skreaver_core::ApiKeyManager>,
     /// OAuth 2.1 manager (None if OAuth is not configured)
     pub oauth_manager: Option<Arc<skreaver_core::auth::oauth::OAuthManager>>,
+    /// Configuration the runtime was created with; `router()` builds the router from it
+    pub config: Arc<HttpRuntimeConfig>,
 }
 
 // AgentInstance and CoordinatorTrait are now imported from agent_instance module
@@ -204,13 +206,14 @@ impl<T: ToolRegistry + Clone + Send + Sync + 'static> HttpAgentRuntime<T> {
         Self {
             agents: agent_factory.agents(),
             tool_registry: Arc::new(secure_registry),
-            rate_limit_state: Arc::new(RateLimitState::new(config.rate_limit)),
+            rate_limit_state: Arc::new(RateLimitState::new(config.rate_limit.clone())),
             backpressure_manager,
             agent_factory: Arc::new(agent_factory),
             security_config: security_config_arc,
             connection_tracker,
             api_key_manager,
             oauth_manager: None,
+            config: Arc::new(config),
         }
     }
 
